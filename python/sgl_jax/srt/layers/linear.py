@@ -20,6 +20,57 @@ from sgl_jax.srt.utils.quantization.quantization_utils import quantize_tensor
 logger = logging.getLogger(__name__)
 
 
+@partial(
+    jax.jit,
+    static_argnames=("mesh", "input_axis", "output_axis", "block_k", "reduce_input_axis"),
+)
+def _requantize_linear_block_fp8(
+    w_q: jax.Array,
+    s_3d: jax.Array,
+    *,
+    mesh: jax.sharding.Mesh,
+    input_axis: str | None,
+    output_axis: str | None,
+    block_k: int,
+    reduce_input_axis: bool,
+) -> tuple[jax.Array, jax.Array]:
+    w_spec = P(output_axis, input_axis)
+    s_in_spec = P(input_axis, None, output_axis)
+    s_out_spec = P(output_axis)
+    fmax = float(jnp.finfo(w_q.dtype).max)
+
+    def _local(w_loc: jax.Array, s_loc: jax.Array) -> tuple[jax.Array, jax.Array]:
+        n_out_loc, n_in_loc = w_loc.shape
+        in_blocks_loc = s_loc.shape[0]
+        eff_bk = (
+            block_k
+            if in_blocks_loc * block_k >= n_in_loc
+            else (n_in_loc + in_blocks_loc - 1) // in_blocks_loc
+        )
+        if n_in_loc == in_blocks_loc * eff_bk:
+            w_f32 = (
+                w_loc.reshape(n_out_loc, in_blocks_loc, eff_bk).astype(jnp.float32)
+                * jnp.transpose(s_loc[:, 0, :], (1, 0))[:, :, None]
+            ).reshape(n_out_loc, n_in_loc)
+        else:
+            s_2d = jnp.repeat(s_loc[:, 0, :], eff_bk, axis=0)[:n_in_loc, :].T
+            w_f32 = w_loc.astype(jnp.float32) * s_2d
+        amax = jnp.max(jnp.abs(w_f32), axis=1)
+        if reduce_input_axis and input_axis is not None:
+            amax = lax.pmax(amax, axis_name=input_axis)
+        new_s = jnp.where(amax == 0.0, jnp.float32(1.0), amax / jnp.float32(fmax))
+        new_w = jnp.clip(w_f32 / new_s[:, None], -fmax, fmax).astype(w_loc.dtype)
+        return new_w, new_s
+
+    return shard_map(
+        _local,
+        mesh=mesh,
+        in_specs=(w_spec, s_in_spec),
+        out_specs=(w_spec, s_out_spec),
+        check_vma=False,
+    )(w_q, s_3d)
+
+
 def _shard_map_output_partition_dim(
     sharding: jax.sharding.Sharding, axis_name: str | None
 ) -> int | None:
@@ -271,6 +322,7 @@ class QuantizedLinear(nnx.Module):
         weight_block_size: tuple[int, int] | None = None,
         allow_narrow_n_blockwise: bool = False,
         scope_name: str = "quantized_linear",
+        weight_is_kn: bool = False,
     ):
         """Initialize the quantized linear layer with pre-quantized weights."""
         # Auto-expand 2D block-quant scale to 3D kernel-ready layout.
@@ -282,7 +334,11 @@ class QuantizedLinear(nnx.Module):
             and not isinstance(weight_scale, jax.ShapeDtypeStruct)
             and weight_scale.ndim == 2
         ):
-            n_out = weight_q.shape[0] if not isinstance(weight_q, jax.ShapeDtypeStruct) else None
+            n_out = (
+                weight_q.shape[1 if weight_is_kn else 0]
+                if not isinstance(weight_q, jax.ShapeDtypeStruct)
+                else None
+            )
             if n_out is not None:
                 weight_scale = expand_block_scale(weight_scale, n_out, int(weight_block_size[0]))
 
@@ -296,7 +352,20 @@ class QuantizedLinear(nnx.Module):
                 if weight_scale.ndim == 3
                 else P(kernel_axes[1])
             )
-            weight_scale = jax.device_put(weight_scale, NamedSharding(mesh, scale_spec))
+            scale_sharding = NamedSharding(mesh, scale_spec)
+            if isinstance(weight_scale, jax.Array):
+                weight_scale = jax.sharding.reshard(weight_scale, scale_sharding)
+            else:
+                weight_scale = jax.device_put(weight_scale, scale_sharding)
+            if isinstance(weight_q, jax.Array) and not isinstance(weight_q, jax.ShapeDtypeStruct):
+                w_spec_init = (
+                    P(kernel_axes[0], kernel_axes[1])
+                    if weight_is_kn
+                    else P(kernel_axes[1], kernel_axes[0])
+                )
+                weight_q = jax.sharding.reshard(
+                    weight_q, NamedSharding(mesh, w_spec_init)
+                )
 
         self.weight_q = nnx.Param(weight_q)
         self.weight_scale = nnx.Param(weight_scale)
@@ -310,6 +379,7 @@ class QuantizedLinear(nnx.Module):
         self.weight_block_size = weight_block_size
         self.allow_narrow_n_blockwise = allow_narrow_n_blockwise
         self.name = scope_name
+        self.weight_is_kn = bool(weight_is_kn)
         # Logical output width when the weight rows were pre-padded to a block
         # multiple at load time (pad_out_rows); None = weight is not padded.
         self.n_out_valid: int | None = None
@@ -530,6 +600,98 @@ class QuantizedLinear(nnx.Module):
         self.n_out_valid = n_local
         return True
 
+    def requantize_block_to_per_channel(self) -> bool:
+        """Convert a static 2D block-scaled FP8 linear in-place to 1D per-channel FP8.
+
+        Replaces the 3D ``[in_blocks, 1, n_out]`` block scale with a 1D ``[n_out]``
+        per-output-channel scale so runtime execution uses native XLA W8A8
+        ``lax.dot_general`` instead of the Pallas blockwise VPU-accumulation kernel.
+        """
+        w_q = self.weight_q.value
+        s_val = self.weight_scale.value
+        if (
+            not isinstance(w_q, jax.Array)
+            or not isinstance(s_val, jax.Array)
+            or isinstance(w_q, jax.ShapeDtypeStruct)
+            or isinstance(s_val, jax.ShapeDtypeStruct)
+        ):
+            return False
+        if getattr(s_val, "ndim", 0) != 3 or self.weight_block_size is None:
+            return False
+        fp8_dtypes = tuple(
+            getattr(jnp, name)
+            for name in ("float8_e4m3fn", "float8_e5m2")
+            if hasattr(jnp, name)
+        )
+        if w_q.dtype not in fp8_dtypes:
+            return False
+
+        if self.n_out_valid is not None:
+            out_axis = self.kernel_axes[1]
+            shards = int(self.mesh.shape[out_axis]) if out_axis is not None else 1
+            valid_global = self.n_out_valid * shards
+            if valid_global < int(w_q.shape[0]):
+                w_q = w_q[:valid_global, :]
+                s_val = s_val[:, :, :valid_global]
+
+        input_axis, output_axis = self.kernel_axes[0], self.kernel_axes[1]
+        w_spec = P(output_axis, input_axis)
+        s_in_spec = P(input_axis, None, output_axis)
+        w_q = jax.sharding.reshard(w_q, NamedSharding(self.mesh, w_spec))
+        s_val = jax.sharding.reshard(s_val, NamedSharding(self.mesh, s_in_spec))
+        block_k = int(self.weight_block_size[1])
+        reduce_input_axis = (
+            input_axis is not None and int(self.mesh.shape.get(input_axis, 1)) > 1
+        )
+        new_wq, new_scale = _requantize_linear_block_fp8(
+            w_q,
+            s_val,
+            mesh=self.mesh,
+            input_axis=input_axis,
+            output_axis=output_axis,
+            block_k=block_k,
+            reduce_input_axis=reduce_input_axis,
+        )
+        self.weight_q.value = new_wq
+        self.weight_scale.value = new_scale
+        self.weight_block_size = None
+        self.allow_narrow_n_blockwise = False
+        self.n_out_valid = None
+        self.weight_is_kn = False
+        return True
+
+    def transpose_to_kn(self) -> bool:
+        """Pre-transpose a 1D per-channel ``[N, K]`` ``QuantizedLinear`` in-place to ``[K, N]``
+        so XLA ``lax.dot_general`` contracts ``(((1,), (0,)))`` without RHS relayout."""
+        if getattr(self, "weight_is_kn", False):
+            return False
+        w_q = self.weight_q.value
+        s_val = self.weight_scale.value
+        if (
+            not isinstance(w_q, jax.Array)
+            or isinstance(w_q, jax.ShapeDtypeStruct)
+            or self.weight_block_size is not None
+            or getattr(s_val, "ndim", -1) == 3
+        ):
+            return False
+        input_axis, output_axis = self.kernel_axes[0], self.kernel_axes[1]
+        if self.mesh is not None:
+            in_spec = P(output_axis, input_axis)
+            out_spec = P(input_axis, output_axis)
+            w_q = jax.sharding.reshard(w_q, NamedSharding(self.mesh, in_spec))
+            w_kn = shard_map(
+                lambda w: jnp.swapaxes(w, 0, 1),
+                mesh=self.mesh,
+                in_specs=in_spec,
+                out_specs=out_spec,
+                check_vma=False,
+            )(w_q)
+        else:
+            w_kn = jnp.swapaxes(w_q, 0, 1)
+        self.weight_q.value = w_kn
+        self.weight_is_kn = True
+        return True
+
     def __call__(
         self,
         x: jax.Array,
@@ -554,11 +716,12 @@ class QuantizedLinear(nnx.Module):
         # Handle batched inputs by reshaping to 2D.
         x_2d = x.reshape(-1, x.shape[-1]) if x.ndim > 2 else x
 
+        is_kn = bool(getattr(self, "weight_is_kn", False))
         scale_val = self.weight_scale.value
         if (
             scale_val.ndim == 2
             and scale_val.shape[1] == 1
-            and scale_val.shape[0] == self.weight_q.value.shape[0]
+            and scale_val.shape[0] == self.weight_q.value.shape[1 if is_kn else 0]
         ):
             scale_val = jnp.squeeze(scale_val, axis=1)
 
@@ -581,7 +744,8 @@ class QuantizedLinear(nnx.Module):
         # as q_b_proj. Explicitly reshard the scale to its expected spec — a no-op
         # when it is already correctly sharded.
         scale_val = jax.sharding.reshard(scale_val, NamedSharding(self.mesh, w_scale_spec))
-        in_specs = (P("data", input_axis), P(output_axis, input_axis), w_scale_spec)
+        w_in_spec = P(input_axis, output_axis) if is_kn else P(output_axis, input_axis)
+        in_specs = (P("data", input_axis), w_in_spec, w_scale_spec)
         weight_val = self.weight_q.value
         if input_axis is None:
             # Reduce axis replicated for this layer (block scale does not tile
@@ -590,14 +754,16 @@ class QuantizedLinear(nnx.Module):
             # narrow-K block-quant layers (e.g. a 2048-wide shared expert at
             # tp32) take this path; tp16 layers are unaffected.
             w_sh = jax.typeof(weight_val).sharding
+            reduce_dim = 0 if is_kn else 1
             if (
                 isinstance(w_sh, NamedSharding)
                 and w_sh.spec
-                and len(w_sh.spec) > 1
-                and w_sh.spec[1] is not None
+                and len(w_sh.spec) > reduce_dim
+                and w_sh.spec[reduce_dim] is not None
             ):
+                rep_w_spec = P(None, output_axis) if is_kn else P(output_axis, None)
                 weight_val = jax.sharding.reshard(
-                    weight_val, NamedSharding(self.mesh, P(output_axis, None))
+                    weight_val, NamedSharding(self.mesh, rep_w_spec)
                 )
 
         target = out_sharding or NamedSharding(self.mesh, P("data", output_axis))
@@ -614,6 +780,7 @@ class QuantizedLinear(nnx.Module):
                 allow_narrow_n_blockwise=self.allow_narrow_n_blockwise,
                 output_scatter_dimension=output_partition_dim,
                 n_out_valid=self.n_out_valid,
+                rhs_is_kn=is_kn,
             ),
             mesh=self.mesh,
             in_specs=in_specs,
@@ -656,7 +823,11 @@ def prepad_replicated_quantized_linears(module: nnx.Module, multiple: int = 256)
         if sub.pad_out_rows(multiple):
             count += 1
             padded[leaf] = padded.get(leaf, 0) + 1
-        elif n_local % multiple != 0 and sub.n_out_valid is None:
+        elif (
+            n_local % multiple != 0
+            and sub.n_out_valid is None
+            and getattr(sub.weight_scale.value, "ndim", -1) == 3
+        ):
             scale = sub.weight_scale.value
             key = f"{leaf}:scale-ndim-{getattr(scale, 'ndim', -1)}"
             skipped[key] = skipped.get(key, 0) + 1
@@ -669,5 +840,22 @@ def prepad_replicated_quantized_linears(module: nnx.Module, multiple: int = 256)
             dict(sorted(padded.items())),
             dict(sorted(skipped.items())),
             dict(sorted(seen.items())),
+        )
+    return count
+
+
+def transpose_per_channel_quantized_linears(module: nnx.Module) -> int:
+    """Pre-transpose all 1D per-channel ``QuantizedLinear`` modules under ``module``
+    from ``[N, K]`` to ``[K, N]`` (enabled by ``SGLANG_JAX_TRANSPOSE_DENSE_FP8_KN=1``)."""
+    if os.environ.get("SGLANG_JAX_TRANSPOSE_DENSE_FP8_KN", "1") == "0":
+        return 0
+    count = 0
+    for _, sub in module.iter_modules():
+        if isinstance(sub, QuantizedLinear) and sub.transpose_to_kn():
+            count += 1
+    if count:
+        logger.info(
+            "Pre-transposed %d per-channel QuantizedLinear modules to [K, N] layout.",
+            count,
         )
     return count

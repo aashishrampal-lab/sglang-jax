@@ -1,10 +1,12 @@
 import logging
-from functools import partial
+import os
+from functools import cache, partial
 from typing import Any
 
 import jax
 import numpy as np
 from flax import nnx
+from jax import lax, shard_map
 from jax import numpy as jnp
 from jax.sharding import NamedSharding
 from jax.sharding import PartitionSpec as P
@@ -16,7 +18,12 @@ from sgl_jax.srt.eplb.expert_location import ExpertLocationMetadata
 from sgl_jax.srt.kernels.fused_mlp import apply_fused_mlp_with_padding
 from sgl_jax.srt.layers.embeddings import Embed, ParallelLMHead, RotaryEmbedding
 from sgl_jax.srt.layers.layernorm import RMSNorm
-from sgl_jax.srt.layers.linear import LinearBase, prepad_replicated_quantized_linears
+from sgl_jax.srt.layers.linear import (
+    LinearBase,
+    QuantizedLinear,
+    prepad_replicated_quantized_linears,
+    transpose_per_channel_quantized_linears,
+)
 from sgl_jax.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor
 from sgl_jax.srt.layers.moe import (
     EPMoE,
@@ -81,6 +88,160 @@ def _load_shared_expert(inputs, *, mesh, quantized_dtype):
         return weight, scale.reshape(1, 1, -1)
 
 
+@partial(
+    jax.jit,
+    static_argnames=("mesh", "ep_axis", "k_axis", "n_axis", "reduce_k_axis"),
+)
+def _requantize_moe_expert_block_fp8(
+    w_q: jax.Array,
+    s_4d: jax.Array,
+    *,
+    mesh: jax.sharding.Mesh,
+    ep_axis,
+    k_axis: str | None,
+    n_axis: str | None,
+    reduce_k_axis: bool,
+) -> tuple[jax.Array, jax.Array]:
+    w_spec = P(ep_axis, k_axis, n_axis)
+    s_in_spec = P(ep_axis, k_axis if s_4d.shape[1] > 1 else None, None, n_axis)
+    s_out_spec = P(ep_axis, None, None, n_axis)
+    fmax = float(jnp.finfo(w_q.dtype).max)
+
+    def _local(w_loc: jax.Array, s_loc: jax.Array) -> tuple[jax.Array, jax.Array]:
+        def _one_expert(pair):
+            w_e, s_e = pair  # w_e: [K, N], s_e: [K_blocks, 1, N]
+            k_dim, n_dim = w_e.shape
+            k_blocks = s_e.shape[0]
+            bk = (k_dim + k_blocks - 1) // k_blocks
+            if k_dim == k_blocks * bk:
+                w_f32 = (
+                    w_e.reshape(k_blocks, bk, n_dim).astype(jnp.float32) * s_e[:, 0:1, :]
+                ).reshape(k_dim, n_dim)
+            else:
+                s_2d = jnp.repeat(s_e[:, 0, :], bk, axis=0)[:k_dim, :]
+                w_f32 = w_e.astype(jnp.float32) * s_2d
+            amax = jnp.max(jnp.abs(w_f32), axis=0)
+            if reduce_k_axis and k_axis is not None:
+                amax = lax.pmax(amax, axis_name=k_axis)
+            new_s = jnp.where(amax == 0.0, jnp.float32(1.0), amax / jnp.float32(fmax))
+            new_w = jnp.clip(w_f32 / new_s[None, :], -fmax, fmax).astype(w_e.dtype)
+            return new_w, new_s.reshape(1, 1, n_dim)
+
+        return lax.map(_one_expert, (w_loc, s_loc))
+
+    return shard_map(
+        _local,
+        mesh=mesh,
+        in_specs=(w_spec, s_in_spec),
+        out_specs=(w_spec, s_out_spec),
+        check_vma=False,
+    )(w_q, s_4d)
+
+
+def requantize_static_block_fp8_model(module: nnx.Module) -> tuple[int, int]:
+    """Convert static block-scaled FP8 linear & routed MoE weights in-place to per-channel FP8.
+
+    Matches tpu-inference's load-time ``requantize_fp8_per_channel`` strategy on TPU:
+    1. Dense ``QuantizedLinear`` layers switch from 2D ``[128, 128]`` block scales
+       (Pallas VPU-accumulation matmul) to 1D per-channel scales (native XLA W8A8
+       ``lax.dot_general``).
+    2. Routed ``FusedEPMoEV2`` / ``EPMoE`` experts switch from ``K=128`` sub-channel
+       scales (12-16 inner scale-group loops per dot) to ``(E, 1, 1, N)`` per-channel
+       scales (single whole-tile dot + single scale multiply).
+
+    Controlled by ``SGLANG_JAX_REQUANTIZE_BLOCK_FP8`` (default ``"1"``).
+    """
+    if os.environ.get("SGLANG_JAX_REQUANTIZE_BLOCK_FP8", "1") == "0":
+        return 0, 0
+
+    linear_count = 0
+    moe_count = 0
+    for _, sub in module.iter_modules():
+        if isinstance(sub, QuantizedLinear):
+            if sub.requantize_block_to_per_channel():
+                linear_count += 1
+        elif isinstance(sub, FusedEPMoEV2):
+            if (
+                sub.w1_scale is None
+                or not isinstance(sub.w1.value, jax.Array)
+                or isinstance(sub.w1.value, jax.ShapeDtypeStruct)
+                or getattr(sub.w1_scale.value, "ndim", 0) != 4
+                or int(sub.w1_scale.value.shape[1]) <= 1
+            ):
+                continue
+            ep_axis = ("data", "tensor")
+            w_sh = NamedSharding(sub.mesh, P(ep_axis, None, None))
+            s_sh = NamedSharding(sub.mesh, P(ep_axis, None, None, None))
+            for w_attr, s_attr in (
+                ("w1", "w1_scale"),
+                ("w3", "w3_scale"),
+                ("w2", "w2_scale"),
+            ):
+                w_param = getattr(sub, w_attr)
+                s_param = getattr(sub, s_attr)
+                w_val = jax.sharding.reshard(w_param.value, w_sh)
+                s_val = jax.sharding.reshard(s_param.value, s_sh)
+                new_w, new_s = _requantize_moe_expert_block_fp8(
+                    w_val,
+                    s_val,
+                    mesh=sub.mesh,
+                    ep_axis=ep_axis,
+                    k_axis=None,
+                    n_axis=None,
+                    reduce_k_axis=False,
+                )
+                w_param.value = new_w
+                s_param.value = new_s
+            sub.quant_block_k = None
+            sub.quant_block_n = None
+            moe_count += 1
+        elif isinstance(sub, EPMoE):
+            if (
+                sub.wi_0_scale is None
+                or not isinstance(sub.wi_0.value, jax.Array)
+                or isinstance(sub.wi_0.value, jax.ShapeDtypeStruct)
+                or getattr(sub.wi_0_scale.value, "ndim", 0) != 4
+                or int(sub.wi_0_scale.value.shape[1]) <= 1
+            ):
+                continue
+            tp_moe = int(sub.moe_mesh.shape.get("tensor", 1))
+            for w_attr, s_attr, k_ax, n_ax in (
+                ("wi_0", "wi_0_scale", None, "tensor"),
+                ("wi_1", "wi_1_scale", None, "tensor"),
+                ("wo", "wo_scale", "tensor", None),
+            ):
+                w_param = getattr(sub, w_attr)
+                s_param = getattr(sub, s_attr)
+                w_val = jax.sharding.reshard(
+                    w_param.value, NamedSharding(sub.moe_mesh, P("expert", k_ax, n_ax))
+                )
+                s_val = jax.sharding.reshard(
+                    s_param.value, NamedSharding(sub.moe_mesh, P("expert", k_ax, None, n_ax))
+                )
+                new_w, new_s = _requantize_moe_expert_block_fp8(
+                    w_val,
+                    s_val,
+                    mesh=sub.moe_mesh,
+                    ep_axis="expert",
+                    k_axis=k_ax,
+                    n_axis=n_ax,
+                    reduce_k_axis=(k_ax is not None and tp_moe > 1),
+                )
+                w_param.value = new_w
+                s_param.value = new_s
+            sub.weight_block_size = None
+            moe_count += 1
+
+    if linear_count or moe_count:
+        logger.info(
+            "Requantized static block-FP8 weights to per-channel FP8 in-place: "
+            "linear_layers=%d, moe_layers=%d",
+            linear_count,
+            moe_count,
+        )
+    return linear_count, moe_count
+
+
 # No-op: FP32 accumulation logic removed to keep native BF16 execution.
 
 
@@ -97,7 +258,24 @@ class GlmNorm(nnx.Module):
         return normalized * self.weight.value + self.bias.value
 
 
+@cache
+def _build_hadamard_np(n: int) -> np.ndarray:
+    if n <= 0 or (n & (n - 1)) != 0:
+        raise ValueError(f"Hadamard size must be a positive power of 2, got {n}")
+    if n == 1:
+        return np.array([[1.0]], dtype=np.float32)
+    h = _build_hadamard_np(n // 2)
+    return np.block([[h, h], [h, -h]])
+
+
+@cache
+def _get_scaled_hadamard_np(n: int) -> np.ndarray:
+    return _build_hadamard_np(n) * (n**-0.5)
+
+
 def get_hadamard_matrix(n):
+    if isinstance(n, int) and n > 0 and (n & (n - 1)) == 0:
+        return jnp.asarray(_build_hadamard_np(n))
     if n == 1:
         return jnp.array([[1.0]])
     h = get_hadamard_matrix(n // 2)
@@ -150,7 +328,13 @@ class GlmDsaIndexer(nnx.Module):
         )
 
     def project(
-        self, hidden_states: jax.Array, qr: jax.Array, positions: jax.Array, rotary_emb: Any
+        self,
+        hidden_states: jax.Array,
+        qr: jax.Array,
+        positions: jax.Array,
+        rotary_emb: Any,
+        *,
+        precomputed_wk: jax.Array | None = None,
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
         """Indexer projections only (query, key, per-head weights); no top-k.
 
@@ -160,7 +344,10 @@ class GlmDsaIndexer(nnx.Module):
         query, _ = self.wq_b(qr)
         query = query.reshape(-1, self.n_head, self.head_dim)
 
-        key, _ = self.wk(hidden_states)
+        if precomputed_wk is not None:
+            key = precomputed_wk
+        else:
+            key, _ = self.wk(hidden_states)
         key = self.k_norm(key)
 
         rope_dim = 64
@@ -176,7 +363,7 @@ class GlmDsaIndexer(nnx.Module):
             query = query.at[:, :, :rope_dim].set(q_rope)
             key = key.at[:, :rope_dim].set(k_rope.squeeze(1))
 
-        h_matrix = get_hadamard_matrix(128) * (128**-0.5)
+        h_matrix = jnp.asarray(_get_scaled_hadamard_np(self.head_dim))
         query = jnp.einsum("thd,de->the", query, h_matrix)
         key = jnp.einsum("td,de->te", key, h_matrix)
 
@@ -184,13 +371,22 @@ class GlmDsaIndexer(nnx.Module):
         return query, key, weights
 
     def __call__(
-        self, hidden_states: jax.Array, qr: jax.Array, positions: jax.Array, rotary_emb: Any
+        self,
+        hidden_states: jax.Array,
+        qr: jax.Array,
+        positions: jax.Array,
+        rotary_emb: Any,
+        *,
+        precomputed_wk: jax.Array | None = None,
     ) -> jax.Array:
         # 1. Project Query and Key
         query, _ = self.wq_b(qr)
         query = query.reshape(-1, self.n_head, self.head_dim)
 
-        key, _ = self.wk(hidden_states)
+        if precomputed_wk is not None:
+            key = precomputed_wk
+        else:
+            key, _ = self.wk(hidden_states)
         key = self.k_norm(key)
 
         # Apply RoPE
@@ -210,8 +406,7 @@ class GlmDsaIndexer(nnx.Module):
             key = key.at[:, :rope_dim].set(k_rope)
 
         # Apply Hadamard Transform
-        h_matrix = get_hadamard_matrix(128)
-        h_matrix = h_matrix * (128**-0.5)
+        h_matrix = jnp.asarray(_get_scaled_hadamard_np(self.head_dim))
 
         query = jnp.einsum("thd,de->the", query, h_matrix)
         key = jnp.einsum("td,de->te", key, h_matrix)
@@ -257,6 +452,8 @@ class Glm5Attention(nnx.Module):
         has_indexer: bool = True,
         indexer_type: str = "full",
         use_dsa_sparse: bool = False,
+        index_head_dim: int = 128,
+        index_n_heads: int = 32,
     ):
         super().__init__()
         self.layer_id = layer_id
@@ -342,8 +539,8 @@ class Glm5Attention(nnx.Module):
             self.indexer = GlmDsaIndexer(
                 hidden_size=hidden_size,
                 q_lora_rank=self.q_lora_rank,
-                index_head_dim=128,
-                index_n_heads=32,
+                index_head_dim=index_head_dim,
+                index_n_heads=index_n_heads,
                 mesh=mesh,
                 dtype=dtype,
                 scope_name="indexer",
@@ -399,6 +596,128 @@ class Glm5Attention(nnx.Module):
             v_head_dim=self.qk_head_dim,
             layer_id=layer_id,
         )
+        self.qkv_a_proj = nnx.data(None) if hasattr(nnx, "data") else None
+        self._qkv_a_has_wk = False
+        self._qkv_a_offsets = None
+
+    def fuse_qkv_a_proj(self, fuse_wk: bool = True, drop_originals: bool = True) -> bool:
+        """Fuse replicated block-quant `q_a_proj` + `kv_a_proj_with_mqa` (+ `indexer.wk`) into one `QuantizedLinear`."""
+        if os.environ.get("SGLANG_JAX_FUSE_QKV_A", "1") == "0" or self.qkv_a_proj is not None:
+            return False
+        if not (
+            isinstance(self.q_a_proj, QuantizedLinear)
+            and isinstance(self.kv_a_proj_with_mqa, QuantizedLinear)
+        ):
+            return False
+        if (
+            self.q_a_proj.kernel_axes != (None, None)
+            or self.kv_a_proj_with_mqa.kernel_axes != (None, None)
+            or self.q_a_proj.bias is not None
+            or self.kv_a_proj_with_mqa.bias is not None
+        ):
+            return False
+        w_qa = self.q_a_proj.weight_q.value
+        s_qa = self.q_a_proj.weight_scale.value
+        w_kva = self.kv_a_proj_with_mqa.weight_q.value
+        s_kva = self.kv_a_proj_with_mqa.weight_scale.value
+        if (
+            not isinstance(w_qa, jax.Array)
+            or not isinstance(s_qa, jax.Array)
+            or not isinstance(w_kva, jax.Array)
+            or not isinstance(s_kva, jax.Array)
+            or isinstance(w_qa, jax.ShapeDtypeStruct)
+            or isinstance(s_qa, jax.ShapeDtypeStruct)
+            or isinstance(w_kva, jax.ShapeDtypeStruct)
+            or isinstance(s_kva, jax.ShapeDtypeStruct)
+        ):
+            return False
+        s_ndim = getattr(s_qa, "ndim", 0)
+        if s_ndim not in (1, 3) or getattr(s_kva, "ndim", 0) != s_ndim:
+            return False
+
+        def _prepare_proj(proj: QuantizedLinear) -> tuple[jax.Array, jax.Array, int, int]:
+            w = proj.weight_q.value
+            s = proj.weight_scale.value
+            valid = proj.n_out_valid or int(w.shape[0])
+            if s_ndim == 1:
+                w = w[:valid, :]
+                s = s[:valid]
+                rem = int(w.shape[0]) % 128
+                if rem != 0:
+                    pad_r = 128 - rem
+                    w = jnp.pad(w, ((0, pad_r), (0, 0)))
+                    s = jnp.pad(s, (0, pad_r), constant_values=1.0)
+            else:
+                proj.pad_out_rows(256)
+                w = proj.weight_q.value
+                s = proj.weight_scale.value
+                valid = proj.n_out_valid or int(w.shape[0])
+            return w, s, valid, int(w.shape[0])
+
+        w_qa, s_qa, qa_valid, qa_pad = _prepare_proj(self.q_a_proj)
+        w_kva, s_kva, kva_valid, kva_pad = _prepare_proj(self.kv_a_proj_with_mqa)
+
+        has_wk = (
+            fuse_wk
+            and self.indexer is not None
+            and isinstance(self.indexer.wk, QuantizedLinear)
+            and self.indexer.wk.kernel_axes == (None, None)
+            and self.indexer.wk.bias is None
+            and isinstance(self.indexer.wk.weight_q.value, jax.Array)
+            and isinstance(self.indexer.wk.weight_scale.value, jax.Array)
+            and not isinstance(self.indexer.wk.weight_q.value, jax.ShapeDtypeStruct)
+            and not isinstance(self.indexer.wk.weight_scale.value, jax.ShapeDtypeStruct)
+            and getattr(self.indexer.wk.weight_scale.value, "ndim", 0) == s_ndim
+        )
+        scale_cat_axis = 0 if s_ndim == 1 else 2
+        if has_wk:
+            w_wk, s_wk, wk_valid, _ = _prepare_proj(self.indexer.wk)
+            w_fused = jnp.concatenate([w_qa, w_kva, w_wk], axis=0)
+            s_fused = jnp.concatenate([s_qa, s_kva, s_wk], axis=scale_cat_axis)
+            self._qkv_a_has_wk = True
+            self._qkv_a_offsets = (
+                qa_valid,
+                qa_pad,
+                qa_pad + kva_valid,
+                qa_pad + kva_pad,
+                qa_pad + kva_pad + wk_valid,
+            )
+        else:
+            w_fused = jnp.concatenate([w_qa, w_kva], axis=0)
+            s_fused = jnp.concatenate([s_qa, s_kva], axis=scale_cat_axis)
+            self._qkv_a_has_wk = False
+            self._qkv_a_offsets = (qa_valid, qa_pad, qa_pad + kva_valid, 0, 0)
+
+        if s_ndim == 3:
+            # Pad total output rows to a multiple of 1024 (e.g. 2816 -> 3072) so
+            # out_block_size = 1024 divides n_out without any runtime jnp.pad.
+            rem_1024 = int(w_fused.shape[0]) % 1024
+            if rem_1024 != 0:
+                pad_rows = 1024 - rem_1024
+                w_fused = jnp.pad(w_fused, ((0, pad_rows), (0, 0)))
+                s_fused = jnp.pad(s_fused, ((0, 0), (0, 0), (0, pad_rows)))
+
+        fused_proj = QuantizedLinear(
+            weight_q=w_fused,
+            weight_scale=s_fused,
+            bias=None,
+            activation_dtype=self.q_a_proj.activation_dtype,
+            mesh=self.mesh,
+            kernel_axes=(None, None),
+            skip_bias_add=False,
+            params_dtype=self.q_a_proj.params_dtype,
+            compute_dtype=self.q_a_proj.compute_dtype,
+            weight_block_size=self.q_a_proj.weight_block_size,
+            allow_narrow_n_blockwise=self.q_a_proj.allow_narrow_n_blockwise,
+            scope_name="quantized_qkv_a_proj",
+        )
+        self.qkv_a_proj = nnx.data(fused_proj) if hasattr(nnx, "data") else fused_proj
+        if drop_originals:
+            self.q_a_proj = nnx.data(None) if hasattr(nnx, "data") else None
+            self.kv_a_proj_with_mqa = nnx.data(None) if hasattr(nnx, "data") else None
+            if has_wk:
+                self.indexer.wk = nnx.data(None) if hasattr(nnx, "data") else None
+        return True
 
     def prepare_weight_loading(self, loader, mappings, prefix):
         from sgl_jax.srt.layers.weight_loading import prepare_absorbed_mla
@@ -488,7 +807,16 @@ class Glm5Attention(nnx.Module):
         dsa_topk_pages_in: jax.Array | None = None,
         dsa_topk_reuse: bool = False,
     ) -> tuple[jax.Array, jax.Array]:
-        q_compressed, _ = self.q_a_proj(hidden_states)
+        if self.qkv_a_proj is not None:
+            qkv_out, _ = self.qkv_a_proj(hidden_states)
+            qa_end, kva_start, kva_end, wk_start, wk_end = self._qkv_a_offsets
+            q_compressed = qkv_out[:, :qa_end]
+            latent_cache = qkv_out[:, kva_start:kva_end]
+            precomputed_wk = qkv_out[:, wk_start:wk_end] if self._qkv_a_has_wk else None
+        else:
+            q_compressed, _ = self.q_a_proj(hidden_states)
+            latent_cache = None
+            precomputed_wk = None
         q_compressed = self.q_a_layernorm(q_compressed)
         q, _ = self.q_b_proj(q_compressed)
         q = q.reshape(-1, self.num_heads, self.qk_head_dim)
@@ -501,18 +829,29 @@ class Glm5Attention(nnx.Module):
             dsa_kwargs["dsa_topk_reuse"] = dsa_topk_reuse
             if self.indexer is not None:
                 q_idx, k_idx, idx_w = self.indexer.project(
-                    hidden_states, q_compressed, positions, self.rotary_emb
+                    hidden_states,
+                    q_compressed,
+                    positions,
+                    self.rotary_emb,
+                    precomputed_wk=precomputed_wk,
                 )
                 dsa_kwargs["q_idx"] = q_idx
                 dsa_kwargs["k_idx"] = k_idx
                 dsa_kwargs["idx_weights"] = idx_w
         elif self.indexer is not None:
-            _ = self.indexer(hidden_states, q_compressed, positions, self.rotary_emb)
+            _ = self.indexer(
+                hidden_states,
+                q_compressed,
+                positions,
+                self.rotary_emb,
+                precomputed_wk=precomputed_wk,
+            )
 
         q_nope = q[:, :, : self.qk_nope_head_dim]
         q_rope = q[:, :, self.qk_nope_head_dim :]
 
-        latent_cache, _ = self.kv_a_proj_with_mqa(hidden_states)
+        if latent_cache is None:
+            latent_cache, _ = self.kv_a_proj_with_mqa(hidden_states)
         compressed, k_rope = jnp.split(latent_cache, [self.kv_lora_rank], axis=-1)
         compressed = self.kv_a_layernorm(compressed)
 
@@ -530,6 +869,40 @@ class Glm5Attention(nnx.Module):
 
         output, _ = self.o_proj(attn_output)
         return output, kv_fused
+
+
+def fuse_glm5_qkv_a_projections(module: nnx.Module) -> int:
+    """Fuse replicated block-quant `q_a_proj` + `kv_a_proj_with_mqa` (+ `indexer.wk`) across all `Glm5Attention` layers."""
+    fused_with_wk = 0
+    fused_no_wk = 0
+    fused_gate_up = 0
+    allow_qkv_a = os.environ.get("SGLANG_JAX_FUSE_QKV_A", "1") != "0"
+    allow_gate_up = os.environ.get("SGLANG_JAX_FUSE_GATE_UP", "1") != "0"
+    for _, sub in module.iter_modules():
+        if isinstance(sub, Glm5Attention):
+            if allow_qkv_a and sub.fuse_qkv_a_proj():
+                if sub._qkv_a_has_wk:
+                    fused_with_wk += 1
+                else:
+                    fused_no_wk += 1
+        elif isinstance(sub, Glm5MLP) and allow_gate_up:
+            if sub.fuse_gate_up_proj():
+                fused_gate_up += 1
+    total = fused_with_wk + fused_no_wk
+    if total:
+        logger.info(
+            "Fused %d Glm5Attention input projections into QuantizedLinear "
+            "(with_wk=%d, shared_no_wk=%d)",
+            total,
+            fused_with_wk,
+            fused_no_wk,
+        )
+    if fused_gate_up:
+        logger.info(
+            "Fused %d Glm5MLP (gate_proj + up_proj) per-channel QuantizedLinear projections",
+            fused_gate_up,
+        )
+    return total + fused_gate_up
 
 
 class Glm5MLP(nnx.Module):
@@ -577,6 +950,7 @@ class Glm5MLP(nnx.Module):
         )
 
         self.act_fn = jax.nn.silu
+        self.gate_up_proj = nnx.data(None) if hasattr(nnx, "data") else None
 
         if use_fused:
             tp_size = mesh.shape["tensor"]
@@ -648,6 +1022,69 @@ class Glm5MLP(nnx.Module):
             )
         return tuple(result)
 
+    def fuse_gate_up_proj(self, drop_originals: bool = True) -> bool:
+        """Fuse unsharded/1-shard per-channel ``gate_proj`` + ``up_proj`` into one ``QuantizedLinear``."""
+        if self.use_fused or self.gate_up_proj is not None:
+            return False
+        if not (
+            isinstance(self.gate_proj, QuantizedLinear)
+            and isinstance(self.up_proj, QuantizedLinear)
+        ):
+            return False
+        if (
+            self.gate_proj.bias is not None
+            or self.up_proj.bias is not None
+            or self.gate_proj.kernel_axes != self.up_proj.kernel_axes
+            or self.gate_proj.kernel_axes[0] is not None
+            or self.gate_proj.weight_block_size is not None
+            or self.up_proj.weight_block_size is not None
+        ):
+            return False
+        out_axis = self.gate_proj.kernel_axes[1]
+        if out_axis is not None and int(self.mesh.shape.get(out_axis, 1)) > 1:
+            return False
+        wg = self.gate_proj.weight_q.value
+        sg = self.gate_proj.weight_scale.value
+        wu = self.up_proj.weight_q.value
+        su = self.up_proj.weight_scale.value
+        if (
+            not isinstance(wg, jax.Array)
+            or not isinstance(sg, jax.Array)
+            or not isinstance(wu, jax.Array)
+            or not isinstance(su, jax.Array)
+            or isinstance(wg, jax.ShapeDtypeStruct)
+            or isinstance(sg, jax.ShapeDtypeStruct)
+            or isinstance(wu, jax.ShapeDtypeStruct)
+            or isinstance(su, jax.ShapeDtypeStruct)
+            or getattr(sg, "ndim", 0) != 1
+            or getattr(su, "ndim", 0) != 1
+            or wg.shape != wu.shape
+        ):
+            return False
+        w_sh = NamedSharding(self.mesh, P(out_axis, None))
+        s_sh = NamedSharding(self.mesh, P(out_axis))
+        w_fused = jax.sharding.reshard(jnp.concatenate([wg, wu], axis=0), w_sh)
+        s_fused = jax.sharding.reshard(jnp.concatenate([sg, su], axis=0), s_sh)
+        fused = QuantizedLinear(
+            weight_q=w_fused,
+            weight_scale=s_fused,
+            bias=None,
+            activation_dtype=self.gate_proj.activation_dtype,
+            mesh=self.mesh,
+            kernel_axes=self.gate_proj.kernel_axes,
+            skip_bias_add=False,
+            params_dtype=self.gate_proj.params_dtype,
+            compute_dtype=self.gate_proj.compute_dtype,
+            weight_block_size=None,
+            allow_narrow_n_blockwise=False,
+            scope_name="quantized_gate_up_proj",
+        )
+        self.gate_up_proj = nnx.data(fused) if hasattr(nnx, "data") else fused
+        if drop_originals:
+            self.gate_proj = nnx.data(None) if hasattr(nnx, "data") else None
+            self.up_proj = nnx.data(None) if hasattr(nnx, "data") else None
+        return True
+
     def __call__(self, hidden_states: jax.Array):
         if self.use_fused and hasattr(self, "w_gu"):
             seq_len, _ = hidden_states.shape
@@ -663,8 +1100,12 @@ class Glm5MLP(nnx.Module):
             )
 
         # Fallback non-fused path
-        a1, _ = self.gate_proj(hidden_states)
-        a2, _ = self.up_proj(hidden_states)
+        if self.gate_up_proj is not None:
+            gu, _ = self.gate_up_proj(hidden_states)
+            a1, a2 = jnp.split(gu, 2, axis=-1)
+        else:
+            a1, _ = self.gate_proj(hidden_states)
+            a2, _ = self.up_proj(hidden_states)
         intermediate_parallel = a2 * self.act_fn(a1)
         if getattr(self.down_proj, "kernel_axes", (None, None))[0] is None:
             # Block-quantized down_proj whose reduce dim does not split into whole
@@ -739,10 +1180,18 @@ class Glm5DecoderLayer(nnx.Module):
             has_indexer=has_indexer,
             indexer_type=indexer_type,
             use_dsa_sparse=use_dsa_sparse,
+            index_head_dim=getattr(config, "index_head_dim", None) or 128,
+            index_n_heads=getattr(config, "index_n_heads", None) or 32,
         )
 
         first_k_dense_replace = getattr(config, "first_k_dense_replace", 0)
-        use_fused_mlp = getattr(config, "_sgl_use_fused_mlp", True)
+        mesh_devs = getattr(mesh, "devices", None)
+        is_tpu_mesh = (
+            mesh_devs is not None
+            and bool(mesh_devs.size)
+            and getattr(mesh_devs.flat[0], "platform", None) == "tpu"
+        )
+        use_fused_mlp = getattr(config, "_sgl_use_fused_mlp", True) and is_tpu_mesh
 
         if layer_id < first_k_dense_replace and not force_moe:
             self.mlp = Glm5MLP(
@@ -774,7 +1223,15 @@ class Glm5DecoderLayer(nnx.Module):
             self.moe_backend = getattr(config, "moe_backend", MoEBackend.EPMOE)
             self.use_fused = self.moe_backend in (MoEBackend.FUSED, MoEBackend.FUSED_V2)
             num_shared_experts = getattr(config, "n_shared_experts", 0)
-            use_inkernel_se = self.moe_backend == MoEBackend.FUSED_V2 and num_shared_experts > 0
+            _tp_se = int(mesh.shape.get("tensor", 1)) if mesh is not None else 1
+            _shard_se = os.environ.get("SGLANG_JAX_SHARD_SHARED_EXPERTS", "1") == "1" and _tp_se > 1
+            use_inkernel_se = (
+                self.moe_backend == MoEBackend.FUSED_V2
+                and num_shared_experts > 0
+                and not _shard_se
+            )
+            self._use_inkernel_se = use_inkernel_se
+            config._sgl_use_inkernel_se = use_inkernel_se
 
             self.topk = TopK(
                 topk=config.num_experts_per_tok,
@@ -883,7 +1340,7 @@ class Glm5DecoderLayer(nnx.Module):
                     quantization_config=getattr(config, "quantization_config", None),
                 )
 
-            if num_shared_experts > 0 and not self.use_fused:
+            if num_shared_experts > 0 and (not self.use_fused or not use_inkernel_se):
                 self.shared_experts = Glm5MLP(
                     hidden_size=config.hidden_size,
                     intermediate_size=config.moe_intermediate_size * num_shared_experts,
@@ -916,6 +1373,7 @@ class Glm5DecoderLayer(nnx.Module):
         forward_batch: ForwardBatch,
         token_to_kv_pool: KVCache,
         residual: jax.Array | None = None,
+        token_valid_mask: jax.Array | None = None,
         dispatch_info: ExpertLocationMetadata | None = None,
         dsa_topk_in: jax.Array | None = None,
         dsa_topk_pages_in: jax.Array | None = None,
@@ -940,6 +1398,82 @@ class Glm5DecoderLayer(nnx.Module):
         )
         hidden_states += residual
         residual = hidden_states
+
+        if (
+            self.is_moe_layer
+            and self.moe_backend == MoEBackend.FUSED_V2
+            and hidden_states.shape[0]
+            >= int(os.environ.get("SGLANG_JAX_EP_SHARD_ROUTER_MIN_TOKENS", "32"))
+            and os.environ.get("SGLANG_JAX_EP_SHARD_ROUTER", "1") == "1"
+        ):
+            mesh = self.mlp.mesh
+            mesh_ep_size = mesh.shape.get("data", 1) * mesh.shape.get("tensor", 1)
+            orig_num_tokens = hidden_states.shape[0]
+            padded_num_tokens = (
+                (orig_num_tokens + mesh_ep_size - 1) // mesh_ep_size
+            ) * mesh_ep_size
+            pad_t = padded_num_tokens - orig_num_tokens
+            ep_sharding = NamedSharding(mesh, P(("data", "tensor"), None))
+            ep_mask_sharding = NamedSharding(mesh, P(("data", "tensor")))
+
+            if self.shared_experts is not None:
+                normed_hs = self.post_attention_layernorm(hidden_states)
+                shared_output = self.shared_experts(normed_hs)
+                ep_input = normed_hs
+            else:
+                shared_output = None
+                ep_input = hidden_states
+
+            def _prep_ep(hs_in, mask_in):
+                if pad_t > 0:
+                    hs_in = jnp.pad(hs_in, ((0, pad_t), (0, 0)))
+                hs_ep_out = jax.sharding.reshard(hs_in, ep_sharding)
+                if mask_in is None:
+                    return hs_ep_out, None
+                if pad_t > 0:
+                    mask_in = jnp.pad(mask_in, (0, pad_t), constant_values=False)
+                return hs_ep_out, jax.sharding.reshard(mask_in, ep_mask_sharding)
+
+            if getattr(mesh, "_any_axis_explicit", False):
+                if token_valid_mask is not None:
+                    hs_ep, mask_ep = jax.sharding.auto_axes(
+                        _prep_ep, out_sharding=(ep_sharding, ep_mask_sharding)
+                    )(ep_input, token_valid_mask)
+                else:
+                    hs_ep = jax.sharding.auto_axes(
+                        lambda h: _prep_ep(h, None)[0], out_sharding=ep_sharding
+                    )(ep_input)
+                    mask_ep = None
+            else:
+                hs_ep, mask_ep = _prep_ep(ep_input, token_valid_mask)
+
+            if self.shared_experts is None:
+                hs_ep = self.post_attention_layernorm(hs_ep)
+            router_logits = self.moe_gate(hs_ep)
+            correction_bias = self.moe_gate.bias.value if self.moe_gate.bias is not None else None
+            topk_weights, topk_ids = self.topk(
+                router_logits,
+                correction_bias,
+                dispatch_info=dispatch_info,
+                routing_sharding=ep_sharding,
+            )
+            if mask_ep is not None:
+                topk_ids = jnp.where(mask_ep[:, None], topk_ids, -1)
+            hidden_states = self.mlp(hs_ep, topk_weights, topk_ids)
+            if pad_t > 0:
+                if getattr(mesh, "_any_axis_explicit", False):
+                    out_sh = NamedSharding(mesh, P("data", None))
+                    hidden_states = jax.sharding.auto_axes(
+                        lambda h: h[:orig_num_tokens], out_sharding=out_sh
+                    )(hidden_states)
+                else:
+                    hidden_states = hidden_states[:orig_num_tokens]
+            if shared_output is not None:
+                hidden_states = hidden_states + shared_output
+            if not getattr(forward_batch, "return_routed_experts", False):
+                topk_ids = None
+            return hidden_states, residual, kv_fused, topk_ids
+
         hidden_states = self.post_attention_layernorm(hidden_states)
 
         if self.is_moe_layer:
@@ -955,6 +1489,8 @@ class Glm5DecoderLayer(nnx.Module):
                 correction_bias,
                 dispatch_info=dispatch_info,
             )
+            if self.use_fused and token_valid_mask is not None:
+                topk_ids = jnp.where(token_valid_mask[:, None], topk_ids, -1)
 
             hidden_states = self.mlp(hidden_states, topk_weights, topk_ids)
 
@@ -965,6 +1501,23 @@ class Glm5DecoderLayer(nnx.Module):
             topk_ids = None
 
         return hidden_states, residual, kv_fused, topk_ids
+
+
+def _resolve_embed_kernel_axes(
+    mesh: jax.sharding.Mesh | None, vocab_size: int
+) -> tuple[Any, None]:
+    emb_world = (
+        int(mesh.shape.get("data", 1)) * int(mesh.shape.get("tensor", 1))
+        if mesh is not None and "data" in mesh.axis_names and "tensor" in mesh.axis_names
+        else 1
+    )
+    if (
+        os.environ.get("SGLANG_JAX_SHARD_EMBED_DP_TP", "1") == "1"
+        and emb_world > 1
+        and vocab_size % emb_world == 0
+    ):
+        return (("data", "tensor"), None)
+    return ("tensor", None)
 
 
 class Glm5Model(nnx.Module):
@@ -983,7 +1536,7 @@ class Glm5Model(nnx.Module):
             features=config.hidden_size,
             dtype=dtype,
             param_dtype=dtype,
-            kernel_axes=("tensor", None),
+            kernel_axes=_resolve_embed_kernel_axes(mesh, config.vocab_size),
             mesh=mesh,
         )
 
@@ -1011,6 +1564,7 @@ class Glm5Model(nnx.Module):
         from sgl_jax.srt.layers.attention.dsa_sparse_backend import DSAFusedCache
 
         hidden_states = self.embed_tokens(forward_batch.input_ids)
+        token_valid_mask = forward_batch.get_token_valid_mask(hidden_states.shape[0])
         residual = None
         layers_kv_fused = []
         layers_idx_fused = []
@@ -1024,6 +1578,7 @@ class Glm5Model(nnx.Module):
                 forward_batch,
                 token_to_kv_pool,
                 residual,
+                token_valid_mask=token_valid_mask,
                 dispatch_info=forward_batch.expert_location_metadata,
                 dsa_topk_in=dsa_topk,
                 dsa_topk_pages_in=dsa_topk_pages,
@@ -1152,8 +1707,41 @@ class Glm5ForCausalLM(nnx.Module):
             dtype=self.dtype,
         )
         weight_mappings = self._create_glm5_weight_mappings(model_config)
-        loader.load(weight_mappings)
+        quant_config = getattr(model_config, "quantization_config", None)
+        if (
+            quant_config is not None
+            and not quant_config.is_static_checkpoint
+            and not getattr(model_config, "_dummy_mode", False)
+            and quant_config.has_moe_quantization()
+        ):
+            import gc
+
+            chunk_size = 20
+            num_layers = self.config.num_hidden_layers
+            for start_layer in range(0, num_layers, chunk_size):
+                end_layer = min(start_layer + chunk_size, num_layers)
+                layer_prefixes = tuple(f"model.layers.{i}." for i in range(start_layer, end_layer))
+                chunk_mappings = {
+                    k: v
+                    for k, v in weight_mappings.items()
+                    if k.startswith(layer_prefixes)
+                    or (end_layer == num_layers and not k.startswith("model.layers."))
+                }
+                loader.load(chunk_mappings)
+                for i in range(start_layer, end_layer):
+                    mlp = getattr(self.model.layers[i], "mlp", None)
+                    if isinstance(mlp, (EPMoE, FusedEPMoE)):
+                        mlp.quantize_weights(
+                            is_static=False,
+                            abstract=getattr(model_config, "_abstract_mode", False),
+                        )
+                gc.collect()
+        else:
+            loader.load(weight_mappings)
+        requantize_static_block_fp8_model(self)
+        fuse_glm5_qkv_a_projections(self)
         prepad_replicated_quantized_linears(self)
+        transpose_per_channel_quantized_linears(self)
 
         logger.info("Absorbed MLA weights and Fused MLP weights processed successfully!")
 
@@ -1166,10 +1754,14 @@ class Glm5ForCausalLM(nnx.Module):
         )
 
     def _create_glm5_weight_mappings(self, model_config: ModelConfig) -> dict:
+        for _lyr in getattr(self.model, "layers", ()):
+            if hasattr(_lyr, "_use_inkernel_se"):
+                self.config._sgl_use_inkernel_se = _lyr._use_inkernel_se
+                break
         mappings = {
             "model.embed_tokens.weight": WeightSpec(
                 target_path="model.embed_tokens.embedding",
-                sharding=("tensor", None),
+                sharding=self.model.embed_tokens.kernel_axes,
                 transpose=False,
             ),
             "model.norm.weight": WeightSpec(
@@ -1368,7 +1960,7 @@ class Glm5ForCausalLM(nnx.Module):
             num_shared = getattr(self.config, "n_shared_experts", 0)
             if num_shared > 0:
                 sp = f"{prefix}.mlp.shared_experts"
-                if moe_backend == "fused_v2":
+                if moe_backend == "fused_v2" and getattr(self.config, "_sgl_use_inkernel_se", True):
                     for hf_name, target_name in (
                         ("gate_proj", "w1_shared"),
                         ("up_proj", "w3_shared"),
@@ -1426,10 +2018,10 @@ class GlmMoeDsaForCausalLM(Glm5ForCausalLM):
         # become QuantizedLinear (no .weight), so post_load_weights cannot
         # populate w_gu/w_d and the abstract ShapeDtypeStruct placeholders
         # leak into jit inputs. Keep fused for bf16-only.
-        # The fused MLP is a TPU Pallas kernel; CPU (interpret/smoke) runs keep the plain path.
-        mc.hf_config._sgl_use_fused_mlp = (
-            mc.quantization_config is None and jax.default_backend() == "tpu"
-        )
+        # Do not call jax.default_backend() inside patch_model_config (runs before
+        # jax.distributed.initialize() on multi-host TPU pods and inside TokenizerManager
+        # where it grabs libtpu_lockfile); Glm5DecoderLayer checks mesh platform instead.
+        mc.hf_config._sgl_use_fused_mlp = mc.quantization_config is None
 
 
 _NEXTN_TOP_LEVEL_MODULES = ("eh_proj", "enorm", "hnorm", "shared_head", "embed_tokens", "lm_head")
@@ -1504,7 +2096,7 @@ class GlmMoeDsaForCausalLMNextN(nnx.Module):
             num_embeddings=config.vocab_size,
             features=config.hidden_size,
             dtype=dtype,
-            kernel_axes=("tensor", None),
+            kernel_axes=_resolve_embed_kernel_axes(mesh, config.vocab_size),
             param_dtype=dtype,
             mesh=mesh,
         )
@@ -1565,6 +2157,7 @@ class GlmMoeDsaForCausalLMNextN(nnx.Module):
         from sgl_jax.srt.layers.attention.dsa_sparse_backend import DSAFusedCache
 
         embed = self.embed_tokens(forward_batch.input_ids)
+        token_valid_mask = forward_batch.get_token_valid_mask(embed.shape[0])
         hidden_in = forward_batch.spec_info.hidden_states
         emb_sh = jax.typeof(embed).sharding
         if isinstance(emb_sh, jax.sharding.NamedSharding):
@@ -1584,6 +2177,7 @@ class GlmMoeDsaForCausalLMNextN(nnx.Module):
             forward_batch,
             token_to_kv_pool,
             None,
+            token_valid_mask=token_valid_mask,
             dispatch_info=forward_batch.expert_location_metadata,
             dsa_topk_in=None,
             dsa_topk_pages_in=dsa_topk_pages_in,
@@ -1605,6 +2199,8 @@ class GlmMoeDsaForCausalLMNextN(nnx.Module):
         return output, kv_cache_list, True, None
 
     def load_weights(self, model_config: ModelConfig):
+        if hasattr(self, "mtp_block") and hasattr(self.mtp_block, "_use_inkernel_se"):
+            model_config.hf_config._sgl_use_inkernel_se = self.mtp_block._use_inkernel_se
         self.loader = WeightLoader(
             model=self, model_config=model_config, mesh=self.mesh, dtype=self.dtype
         )
@@ -1612,7 +2208,10 @@ class GlmMoeDsaForCausalLMNextN(nnx.Module):
         # MLA absorption and fused-MLP packing run inside loader.load via the
         # modules' prepare_weight_loading hooks (#1716); no post-load pass.
         self.loader.load(mappings)
+        requantize_static_block_fp8_model(self)
+        fuse_glm5_qkv_a_projections(self)
         prepad_replicated_quantized_linears(self)
+        transpose_per_channel_quantized_linears(self)
 
     def get_shared_weight_paths(self):
         # Filled from the target model by EagleDraftWorker._share_embed_head.

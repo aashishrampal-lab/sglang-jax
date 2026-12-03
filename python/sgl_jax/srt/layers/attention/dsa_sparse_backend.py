@@ -281,6 +281,7 @@ class DSASparseAttentionBackend(MLAAttentionBackend):
             else layer.scaling
         )
         dpa = self.attention_data_partition_axis
+        new_kv_c, new_k_pe = self._prepare_kv_inputs(new_kv_c, new_k_pe, kv_cache, token_to_kv_pool, dpa)
         md = self.forward_metadata
 
         # ── dense short-circuit ────────────────────────────────────────────
@@ -464,6 +465,20 @@ class DSASparseAttentionBackend(MLAAttentionBackend):
     # ────────────────────────────────────────────────────────────────────────
     # internals
     # ────────────────────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _prepare_kv_inputs(new_kv_c, new_k_pe, kv_cache, token_to_kv_pool, dpa: str):
+        new_k_pe = jax.sharding.reshard(new_k_pe, P(dpa, None))
+        kv_elem_dtype = (
+            getattr(token_to_kv_pool, "dtype", kv_cache.dtype)
+            if kv_cache.dtype == jnp.uint32
+            else kv_cache.dtype
+        )
+        if new_kv_c.dtype != kv_elem_dtype:
+            new_kv_c = new_kv_c.astype(kv_elem_dtype)
+        if new_k_pe.dtype != kv_elem_dtype:
+            new_k_pe = new_k_pe.astype(kv_elem_dtype)
+        return new_kv_c, new_k_pe
 
     def _maybe_index(
         self,
