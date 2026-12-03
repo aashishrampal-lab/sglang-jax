@@ -326,6 +326,71 @@ class GlmDsaIndexer(nnx.Module):
             mesh=mesh,
             scope_name="weights_proj",
         )
+        self.wk_weights_proj = nnx.data(None) if hasattr(nnx, "data") else None
+
+    def fuse_wk_weights_proj(self, drop_originals: bool = True) -> bool:
+        """Fuse standalone BF16 ``wk`` + ``weights_proj`` into one ``LinearBase``."""
+        if os.environ.get("DSA_FUSED_WK_WEIGHTS", "1") == "0" or self.wk_weights_proj is not None:
+            return False
+        if self.wk is None or self.weights_proj is None:
+            return False
+        if isinstance(self.wk, QuantizedLinear) or isinstance(self.weights_proj, QuantizedLinear):
+            return False
+        if (
+            getattr(self.wk, "kernel_axes", None) != (None, None)
+            or getattr(self.weights_proj, "kernel_axes", None) != (None, None)
+            or getattr(self.wk, "bias", None) is not None
+            or getattr(self.weights_proj, "bias", None) is not None
+        ):
+            return False
+        w_k = self.wk.weight.value
+        w_p = self.weights_proj.weight.value
+        if (
+            not isinstance(w_k, jax.Array)
+            or not isinstance(w_p, jax.Array)
+            or isinstance(w_k, jax.ShapeDtypeStruct)
+            or isinstance(w_p, jax.ShapeDtypeStruct)
+            or w_k.dtype != w_p.dtype
+        ):
+            return False
+        fused = LinearBase(
+            input_size=int(w_k.shape[0]),
+            output_size=int(w_k.shape[1] + w_p.shape[1]),
+            use_bias=False,
+            kernel_axes=(None, None),
+            params_dtype=w_k.dtype,
+            mesh=self.mesh,
+            scope_name="wk_weights_proj",
+        )
+        fused.weight.value = jnp.concatenate([w_k, w_p], axis=1)
+        self.wk_weights_proj = nnx.data(fused) if hasattr(nnx, "data") else fused
+        if drop_originals:
+            self.wk = nnx.data(None) if hasattr(nnx, "data") else None
+            self.weights_proj = nnx.data(None) if hasattr(nnx, "data") else None
+        return True
+
+    def _project_key_and_weights(
+        self,
+        hidden_states: jax.Array,
+        *,
+        precomputed_wk: jax.Array | None = None,
+    ) -> tuple[jax.Array, jax.Array | None]:
+        if precomputed_wk is not None:
+            return precomputed_wk, None
+        if self.wk_weights_proj is not None:
+            kw_out, _ = self.wk_weights_proj(hidden_states)
+            return kw_out[:, : self.head_dim], kw_out[:, self.head_dim :]
+        key, _ = self.wk(hidden_states)
+        return key, None
+
+    @staticmethod
+    def _hadamard(x: jax.Array, h_matrix: jax.Array) -> jax.Array:
+        return jax.lax.dot_general(
+            x,
+            h_matrix,
+            (((x.ndim - 1,), (0,)), ((), ())),
+            preferred_element_type=jnp.float32,
+        )
 
     def project(
         self,
@@ -351,10 +416,8 @@ class GlmDsaIndexer(nnx.Module):
         query, _ = self.wq_b(qr_q)
         query = query.reshape(-1, self.n_head, self.head_dim)
 
-        if precomputed_wk is not None:
-            key = precomputed_wk
-        else:
-            key, _ = self.wk(hidden_states)
+        key, w_all = self._project_key_and_weights(hidden_states, precomputed_wk=precomputed_wk)
+        weights = (w_all[q_group - 1 :: q_group] if use_q_slice else w_all) if w_all is not None else None
         key = self.k_norm(key)
 
         rope_dim = 64
@@ -374,11 +437,21 @@ class GlmDsaIndexer(nnx.Module):
             query = query.at[:, :, :rope_dim].set(q_rope)
             key = key.at[:, :rope_dim].set(k_rope.squeeze(1))
 
-        h_matrix = jnp.asarray(_get_scaled_hadamard_np(self.head_dim))
-        query = jnp.einsum("thd,de->the", query, h_matrix)
-        key = jnp.einsum("td,de->te", key, h_matrix)
+        orig_dtype = query.dtype
+        h_matrix = jnp.asarray(_get_scaled_hadamard_np(self.head_dim), dtype=orig_dtype)
+        if not use_q_slice and key.dtype == orig_dtype and query.shape[0] == key.shape[0]:
+            qk_flat = jnp.concatenate((query, key[:, None, :]), axis=1).reshape(-1, self.head_dim)
+            qk_h = self._hadamard(qk_flat, h_matrix).astype(orig_dtype).reshape(
+                query.shape[0], self.n_head + 1, self.head_dim
+            )
+            query = qk_h[:, : self.n_head, :]
+            key = qk_h[:, self.n_head, :]
+        else:
+            query = self._hadamard(query, h_matrix).astype(orig_dtype)
+            key = self._hadamard(key.astype(orig_dtype), h_matrix).astype(key.dtype)
 
-        weights, _ = self.weights_proj(hs_q)
+        if weights is None:
+            weights, _ = self.weights_proj(hs_q)
         return query, key, weights
 
     def project_key_only(
@@ -390,10 +463,7 @@ class GlmDsaIndexer(nnx.Module):
         precomputed_wk: jax.Array | None = None,
     ) -> jax.Array:
         """Indexer key projection only (for KV-only draft prefill on 1P)."""
-        if precomputed_wk is not None:
-            key = precomputed_wk
-        else:
-            key, _ = self.wk(hidden_states)
+        key, _ = self._project_key_and_weights(hidden_states, precomputed_wk=precomputed_wk)
         key = self.k_norm(key)
 
         rope_dim = 64
@@ -404,9 +474,8 @@ class GlmDsaIndexer(nnx.Module):
         else:
             key = key.at[:, :rope_dim].set(k_rope.squeeze(1))
 
-        h_matrix = jnp.asarray(_get_scaled_hadamard_np(self.head_dim))
-        key = jnp.einsum("td,de->te", key, h_matrix)
-        return key
+        h_matrix = jnp.asarray(_get_scaled_hadamard_np(self.head_dim), dtype=key.dtype)
+        return self._hadamard(key, h_matrix).astype(key.dtype)
 
     def __call__(
         self,
@@ -417,52 +486,14 @@ class GlmDsaIndexer(nnx.Module):
         *,
         precomputed_wk: jax.Array | None = None,
     ) -> jax.Array:
-        # 1. Project Query and Key
-        query, _ = self.wq_b(qr)
-        query = query.reshape(-1, self.n_head, self.head_dim)
-
-        if precomputed_wk is not None:
-            key = precomputed_wk
-        else:
-            key, _ = self.wk(hidden_states)
-        key = self.k_norm(key)
-
-        # Apply RoPE
-        rope_dim = 64
-        q_rope = query[:, :, :rope_dim]
-        k_rope = key[:, :rope_dim]
-        k_rope = k_rope[:, None, :]  # Add head dim for RoPE
-
-        q_rope, k_rope = rotary_emb(positions, q_rope, k_rope)
-        k_rope = k_rope.squeeze(1)  # Remove head dim
-
-        if _INDEXER_ROPE_CONCAT:
-            query = jnp.concatenate((q_rope, query[:, :, rope_dim:]), axis=-1)
-            key = jnp.concatenate((k_rope, key[:, rope_dim:]), axis=-1)
-        else:
-            query = query.at[:, :, :rope_dim].set(q_rope)
-            key = key.at[:, :rope_dim].set(k_rope)
-
-        # Apply Hadamard Transform
-        h_matrix = jnp.asarray(_get_scaled_hadamard_np(self.head_dim))
-
-        query = jnp.einsum("thd,de->the", query, h_matrix)
-        key = jnp.einsum("td,de->te", key, h_matrix)
-
-        # 2. Compute Logits (simplified dense dot product)
+        query, key, weights = self.project(
+            hidden_states, qr, positions, rotary_emb, precomputed_wk=precomputed_wk
+        )
         key_replicated = jax.sharding.reshard(
             key, jax.sharding.NamedSharding(self.mesh, P(None, None))
         )
         logits = jnp.einsum("ijk,lk->ijl", query, key_replicated)
-
-        # 3. Apply weights_proj
-        weights, _ = self.weights_proj(hidden_states)
-
-        # Scale and apply weights
-        scaling = self.head_dim**-0.5
-        logits = logits * scaling * weights[:, :, None]
-
-        # 4. Top-K Selection (Top-1 for now to match dummy shape [T, n_head])
+        logits = logits * (self.head_dim**-0.5) * weights[:, :, None]
         _, topk_ids = jax.lax.top_k(logits, 1)
         topk_ids = topk_ids.squeeze(-1)
 
@@ -997,6 +1028,7 @@ def fuse_glm5_qkv_a_projections(module: nnx.Module) -> int:
     """Fuse replicated block-quant `q_a_proj` + `kv_a_proj_with_mqa` (+ `indexer.wk`) across all `Glm5Attention` layers."""
     fused_with_wk = 0
     fused_no_wk = 0
+    fused_bf16_wk_w = 0
     fused_gate_up = 0
     allow_qkv_a = os.environ.get("SGLANG_JAX_FUSE_QKV_A", "1") != "0"
     allow_gate_up = os.environ.get("SGLANG_JAX_FUSE_GATE_UP", "1") != "0"
@@ -1007,6 +1039,8 @@ def fuse_glm5_qkv_a_projections(module: nnx.Module) -> int:
                     fused_with_wk += 1
                 else:
                     fused_no_wk += 1
+            if sub.indexer is not None and sub.indexer.fuse_wk_weights_proj():
+                fused_bf16_wk_w += 1
         elif isinstance(sub, Glm5MLP) and allow_gate_up:
             if sub.fuse_gate_up_proj():
                 fused_gate_up += 1
@@ -1019,12 +1053,17 @@ def fuse_glm5_qkv_a_projections(module: nnx.Module) -> int:
             fused_with_wk,
             fused_no_wk,
         )
+    if fused_bf16_wk_w:
+        logger.info(
+            "Fused %d GlmDsaIndexer standalone BF16 (wk + weights_proj) projections",
+            fused_bf16_wk_w,
+        )
     if fused_gate_up:
         logger.info(
             "Fused %d Glm5MLP (gate_proj + up_proj) per-channel QuantizedLinear projections",
             fused_gate_up,
         )
-    return total + fused_gate_up
+    return total + fused_bf16_wk_w + fused_gate_up
 
 
 class Glm5MLP(nnx.Module):
